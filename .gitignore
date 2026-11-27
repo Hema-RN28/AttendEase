@@ -1,0 +1,15 @@
+node_modules
+client/dist
+server/.env
+server/scripts/demo-credentials.local.json
+.env
+client/.env
+server/.env
+.vercel
+npm-debug.log*
+AUDIT_REPORT.md
+DASHBOARD_DATA_FIX_REPORT.md
+DASHBOARD_DESIGN_UPDATE.md
+DATABASE_CONNECTION_REPORT.md
+DATA_DISPLAY_FIX_REPORT.md
+GEMINI_INTEGRATION_REPORT.md
