@@ -44,7 +44,7 @@ Each subject has its own threshold (default 75%, editable by an administrator). 
 | `GEMINI_API_KEY` | API | Google AI Studio key; server-side only |
 | `GEMINI_MODEL` | API | Model name; defaults to `gemini-3.8-flash` |
 | `ADMIN_EMAIL` / `ADMIN_PASSWORD` | API | First-run admin account |
-| `VITE_API_URL` | Frontend | API base URL, e.g. `https://your-api.onrender.com/api` |
+| `VITE_API_URL` | Frontend | Render API origin or API base URL, e.g. `https://your-api.onrender.com` or `https://your-api.onrender.com/api` |
 
 Never put Gemini keys or JWT secrets in frontend environment variables. Configure the bootstrap administrator credentials in the hosting provider's secret settings before deployment.
 
@@ -56,7 +56,7 @@ Use the included `render.yaml` as a blueprint or create a Node web service with 
 
 ### Vercel
 
-Import the repository. The included `vercel.json` builds the client workspace and serves `client/dist` with SPA rewrites. Set `VITE_API_URL` to the deployed Render API URL ending in `/api`. Set the API's `CLIENT_URL` to the deployed Vercel origin.
+Import the repository. The included `vercel.json` builds the client workspace and serves `client/dist` with SPA rewrites. Set `VITE_API_URL` to the deployed Render API origin or its `/api` URL; the client normalizes either form to `/api`. Set the API's `CLIENT_URL` to the deployed Vercel origin. Redeploy the frontend after changing its environment variables because Vite embeds them at build time.
 
 ### MongoDB Atlas
 

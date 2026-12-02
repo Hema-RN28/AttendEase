@@ -4,8 +4,10 @@ import axios from 'axios';
 import { Activity, AlertTriangle, ArrowDownRight, ArrowRight, ArrowUpRight, Bell, BookOpen, CalendarDays, Calculator, Check, ChevronDown, CircleHelp, ClipboardCheck, Clock3, Eye, EyeOff, GraduationCap, LayoutDashboard, LogOut, Menu, Moon, Plus, Search, Settings, ShieldCheck, Sparkles, Sun, Users, X } from 'lucide-react';
 import { Area, AreaChart, CartesianGrid, ReferenceLine, ResponsiveContainer, Tooltip, XAxis, YAxis } from 'recharts';
 
-const api = axios.create({ baseURL: import.meta.env.VITE_API_URL || 'http://localhost:5000/api' });
-const docsUrl = (import.meta.env.VITE_API_URL || 'http://localhost:5000/api').replace(/\/api\/?$/, '/api/docs');
+const configuredApiUrl = (import.meta.env.VITE_API_URL || 'http://localhost:5000').replace(/\/+$/, '');
+const apiBaseUrl = /\/api$/i.test(configuredApiUrl) ? configuredApiUrl : `${configuredApiUrl}/api`;
+const api = axios.create({ baseURL: apiBaseUrl });
+const docsUrl = apiBaseUrl.replace(/\/api$/i, '/api/docs');
 api.interceptors.request.use(config => { const token = sessionStorage.getItem('ae-token'); if (token) config.headers.Authorization = `Bearer ${token}`; return config; });
 const fmtDate = value => value ? new Date(value).toLocaleDateString('en-IN', { day: 'numeric', month: 'short', year: 'numeric' }) : '—';
 const initials = name => (name || 'A').split(' ').map(n => n[0]).join('').slice(0, 2).toUpperCase();
