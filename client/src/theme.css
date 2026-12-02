@@ -523,6 +523,9 @@ tbody tr:last-child td { border-bottom: 0; }
 .chat-message.assistant .chat-bubble.typing { color: var(--color-primary-contrast); }
 .chat-message.assistant .typing i { background: color-mix(in srgb, #fff 76%, var(--color-primary)); }
 .chat-message.assistant .typing span { color: color-mix(in srgb, #fff 82%, var(--color-primary)); }
+.chat-bubble { white-space: pre-wrap; overflow-wrap: anywhere; }
+.chat-code { max-width: 100%; margin: 10px 0; padding: 12px; overflow-x: auto; border: 1px solid color-mix(in srgb, #fff 20%, transparent); border-radius: 9px; background: rgba(15, 23, 42, .28); color: inherit; }
+.chat-code code { white-space: pre; overflow-wrap: normal; font: 12px/1.6 ui-monospace, SFMono-Regular, Consolas, monospace; }
 .assistant-avatar, .powered, .coach-icon, .calculator-icon, .settings-shield {
   box-shadow: inset 0 1px 0 color-mix(in srgb, #fff 54%, transparent);
 }

@@ -145,12 +145,28 @@ function IntegrationsPage(){const[status,setStatus]=useState(null);const[key,set
 
 function NotificationsPage(){const[list,setList]=useState([]);const load=()=>api.get('/notifications').then(r=>setList(r.data.notifications));useEffect(()=>{load()},[]);const read=async n=>{await api.patch(`/notifications/${n._id}/read`);load()};return <><PageHeading eyebrow="UPDATES" title="Notifications" subtitle="Important changes to your attendance and account."/><section className="card notifications-card">{list.length?list.map(n=><div className={`notification-row ${!n.readAt?'unread':''}`} key={n._id}><span className={`notification-icon ${n.type}`}><Bell size={17}/></span><div className="notification-copy"><b>{n.title}</b><p>{n.message}</p><small>{fmtDate(n.createdAt)}</small></div>{!n.readAt&&<button className="text-link" onClick={()=>read(n)}>Mark read</button>}</div>):<EmptyState icon={Bell} title="You’re all caught up" detail="New alerts and updates will appear here."/>}</section></>}
 
+const assistantGreeting = 'Hi! I’m AttendEase AI. Ask me about anything—from programming and science to careers and everyday questions. I can also answer attendance questions using your verified records.';
+
+function AssistantMessageText({ text }) {
+  const parts = [];
+  const codeBlock = /```([^\r\n`]*)[ \t]*\r?\n([\s\S]*?)```/g;
+  let cursor = 0;
+  let match;
+  while ((match = codeBlock.exec(text)) !== null) {
+    if (match.index > cursor) parts.push(<span key={`text-${cursor}`}>{text.slice(cursor, match.index)}</span>);
+    parts.push(<pre className="chat-code" key={`code-${match.index}`}><code>{match[2]}</code></pre>);
+    cursor = codeBlock.lastIndex;
+  }
+  if (cursor < text.length || parts.length === 0) parts.push(<span key={`text-${cursor}`}>{text.slice(cursor)}</span>);
+  return <>{parts}</>;
+}
+
 function AssistantPage() {
   const [question, setQuestion] = useState('');
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState('');
   const [retryQuestion, setRetryQuestion] = useState('');
-  const [messages, setMessages] = useState([{ role: 'assistant', text: 'Hi! Ask about your attendance, shortage alerts, or a plan to improve. Attendance figures and class calculations are fetched and calculated from your records.' }]);
+  const [messages, setMessages] = useState([{ role: 'assistant', text: assistantGreeting, isIntro: true }]);
   const messagesRef = useRef(null);
   const sendLockRef = useRef(false);
   useEffect(() => { if (messagesRef.current) messagesRef.current.scrollTop = messagesRef.current.scrollHeight; }, [messages, busy, error]);
@@ -161,7 +177,7 @@ function AssistantPage() {
     setBusy(true);
     setError('');
     try {
-      const history = previousMessages.filter(message => message.role === 'user' || (message.role === 'assistant' && message.facts)).slice(-8).map(message => ({ role: message.role, text: message.text }));
+      const history = previousMessages.filter(message => (message.role === 'user' || message.role === 'assistant') && !message.isIntro).slice(-16).map(message => ({ role: message.role, text: message.text }));
       const { data } = await api.post('/ai/guidance', { question: cleanQuestion, history }, { timeout: 45000 });
       setMessages(current => [...current, { role: 'assistant', text: data.answer, facts: data.facts }]);
       setRetryQuestion('');
@@ -183,11 +199,46 @@ function AssistantPage() {
   };
   const retry = () => { if (retryQuestion && !sendLockRef.current) void send(retryQuestion, messages.slice(0, -1)); };
   const reset = () => {
-    setMessages([{ role: 'assistant', text: 'Hi! Ask about your attendance, shortage alerts, or a plan to improve. Attendance figures and class calculations are fetched and calculated from your records.' }]);
+    setMessages([{ role: 'assistant', text: assistantGreeting, isIntro: true }]);
     setQuestion(''); setError(''); setRetryQuestion('');
   };
-  const suggestions = ['How many classes do I need to attend next?', 'Which subject needs attention first?', 'Help me make a plan to reach 75%.'];
-  return <><PageHeading eyebrow="AI ATTENDANCE ASSISTANT" title="A little clarity goes a long way." subtitle="Personalized guidance grounded in your real attendance record."/><section className="assistant-layout"><div className="card chat-card"><div className="chat-header"><div className="assistant-avatar"><Sparkles size={18}/></div><div><b>AttendEase coach</b><span><i/> Gemini assistant</span></div><span className="powered">GEMINI AI</span><button type="button" className="chat-reset" onClick={reset} disabled={busy}>New chat</button></div><div className="chat-messages" ref={messagesRef} aria-live="polite" aria-busy={busy}>{messages.map((message,index)=><div className={'chat-message '+message.role} key={index}><div className="chat-bubble">{message.text}</div>{message.role === 'assistant' && message.facts?.subjects?.length > 0 && <div className="chat-facts"><b className="chat-facts-title">Verified from your attendance records</b>{message.facts.subjects.map(subject=><div className="chat-fact" key={subject.code}><div><b>{subject.name}</b><span>{subject.percentage === null ? 'No attendance records yet' : subject.attended + ' of ' + subject.total + ' classes · ' + subject.percentage + '%'}</span></div><small>{subject.total === 0 ? 'Calculation available after attendance is recorded' : subject.classesNeeded === null ? '100% target cannot be reached after an absence' : subject.classesNeeded === 0 ? 'On track for ' + subject.targetPercentage + '%' : subject.classesNeeded + ' consecutive classes needed for ' + subject.targetPercentage + '%'}</small></div>)}</div>}</div>)}{busy && <div className="chat-message assistant"><div className="chat-bubble typing" role="status"><i/><i/><i/><span>Gemini is thinking…</span></div></div>}</div>{error && <div className="chat-error" role="alert"><span>{error}</span>{retryQuestion && <button type="button" className="button quiet" onClick={retry} disabled={busy}>Retry</button>}</div>}<form className="chat-input" onSubmit={submit}><input aria-label="Ask the attendance assistant" maxLength={1200} value={question} onChange={event => setQuestion(event.target.value)} placeholder="Ask about your attendance…" disabled={busy}/><button className="button primary" disabled={busy||!question.trim()}>{busy ? 'Sending…' : <>Send <ArrowRight size={15}/></>}</button></form><p className="chat-disclaimer">Verified attendance figures come from your records. Confirm institutional policies with your faculty.</p></div><aside className="assistant-side"><div className="card prompt-card"><div className="eyebrow">TRY ASKING</div>{suggestions.map(prompt=><button type="button" onClick={()=>setQuestion(prompt)} key={prompt} disabled={busy}>{prompt}<ArrowRight size={14}/></button>)}</div><div className="coach-tip"><Sparkles size={18}/><b>Built around your data</b><p>Gemini explains your attendance using verified subject figures and shortage information fetched by the server.</p></div></aside></section></>;
+  const suggestions = ['Explain React hooks with an example.', 'Write a Python binary search program.', 'How can I prepare for an AI internship?', 'How many classes do I need to reach 75%?'];
+  return <>
+    <PageHeading eyebrow="AI ASSISTANT" title="Ask me anything." subtitle="General-purpose help, with verified attendance insight when you need it."/>
+    <section className="assistant-layout">
+      <div className="card chat-card">
+        <div className="chat-header">
+          <div className="assistant-avatar"><Sparkles size={18}/></div>
+          <div><b>AttendEase AI</b><span><i/> Gemini assistant</span></div>
+          <span className="powered">GEMINI AI</span>
+          <button type="button" className="chat-reset" onClick={reset} disabled={busy}>New chat</button>
+        </div>
+        <div className="chat-messages" ref={messagesRef} aria-live="polite" aria-busy={busy}>
+          {messages.map((message, index) => <div className={'chat-message ' + message.role} key={index}>
+            <div className="chat-bubble">{message.role === 'assistant' ? <AssistantMessageText text={message.text}/> : message.text}</div>
+            {message.role === 'assistant' && message.facts?.subjects?.length > 0 && <div className="chat-facts">
+              <b className="chat-facts-title">Verified from your attendance records</b>
+              {message.facts.subjects.map(subject => <div className="chat-fact" key={subject.code}>
+                <div><b>{subject.name}</b><span>{subject.percentage === null ? 'No attendance records yet' : subject.attended + ' of ' + subject.total + ' classes · ' + subject.percentage + '%'}</span></div>
+                <small>{subject.total === 0 ? 'Calculation available after attendance is recorded' : subject.classesNeeded === null ? '100% target cannot be reached after an absence' : subject.classesNeeded === 0 ? 'On track for ' + subject.targetPercentage + '%' : subject.classesNeeded + ' consecutive classes needed for ' + subject.targetPercentage + '%'}</small>
+              </div>)}
+            </div>}
+          </div>)}
+          {busy && <div className="chat-message assistant"><div className="chat-bubble typing" role="status"><i/><i/><i/><span>Gemini is thinking…</span></div></div>}
+        </div>
+        {error && <div className="chat-error" role="alert"><span>{error}</span>{retryQuestion && <button type="button" className="button quiet" onClick={retry} disabled={busy}>Retry</button>}</div>}
+        <form className="chat-input" onSubmit={submit}>
+          <input aria-label="Message the AI assistant" maxLength={1200} value={question} onChange={event => setQuestion(event.target.value)} placeholder="Ask me anything…" disabled={busy}/>
+          <button className="button primary" disabled={busy||!question.trim()}>{busy ? 'Sending…' : <>Send <ArrowRight size={15}/></>}</button>
+        </form>
+        <p className="chat-disclaimer">General answers may be incomplete or out of date. Attendance figures are included only when verified from your records.</p>
+      </div>
+      <aside className="assistant-side">
+        <div className="card prompt-card"><div className="eyebrow">TRY ASKING</div>{suggestions.map(prompt => <button type="button" onClick={() => setQuestion(prompt)} key={prompt} disabled={busy}>{prompt}<ArrowRight size={14}/></button>)}</div>
+        <div className="coach-tip"><Sparkles size={18}/><b>Helpful across topics</b><p>Ask about programming, study plans, science, careers, writing, or your attendance.</p></div>
+      </aside>
+    </section>
+  </>;
 }
 
 function SettingsPage(){const[user,setUser]=useState(null);const[webhooks,setWebhooks]=useState([]);const[url,setUrl]=useState('');const[msg,setMsg]=useState('');const[secret,setSecret]=useState('');useEffect(()=>{api.get('/auth/me').then(r=>setUser(r.data.user));if(sessionStorage.getItem('ae-token'))api.get('/admin/webhooks').then(r=>setWebhooks(r.data.webhooks)).catch(()=>{});},[]);const create=async e=>{e.preventDefault();try{const{data}=await api.post('/admin/webhooks',{url,events:['attendance.recorded','attendance.shortage']});setSecret(data.secret);setWebhooks([data.webhook,...webhooks]);setUrl('');setMsg('Webhook added. Copy the secret now; it won’t be shown again.');}catch(err){setMsg(err.response?.data?.message||'Webhook could not be created.');}};return <><PageHeading eyebrow="PREFERENCES" title="Settings" subtitle="Your account details and integration settings."/><div className="settings-grid"><section className="card settings-card"><CardTitle title="Profile" subtitle="Your AttendEase account"/><div className="settings-profile"><div className="avatar settings-avatar">{initials(user?.name)}</div><div><b>{user?.name||'—'}</b><span>{user?.email}</span></div></div><div className="settings-line"><span>Account type</span><b className="role-tag">{user?.role||'—'}</b></div><div className="settings-line"><span>Department</span><b>{user?.department||'—'}</b></div>{user?.role==='admin'&&<><div className="divider"/><CardTitle title="Webhooks" subtitle="Send event updates to your services"/><form className="webhook-form" onSubmit={create}><input type="url" required placeholder="https://example.com/webhook" value={url} onChange={e=>setUrl(e.target.value)}/><button className="button primary">Add webhook</button></form>{msg&&<p className="inline-message">{msg}</p>}{secret&&<code className="secret-code">{secret}</code>}{webhooks.map(w=><div className="webhook-row" key={w._id||w.id}><span className="mini-dot"/>{w.url}<span className="role-tag">{w.active?'Active':'Paused'}</span></div>)}</>}</section><section className="card security-card"><span className="settings-shield"><ShieldCheck size={21}/></span><h2>Security you can count on.</h2><p>Passwords are hashed before storage, access is role-based, and your session token stays on this device.</p><div className="security-points"><span><Check size={15}/> Protected account</span><span><Check size={15}/> Encrypted connection ready</span><span><Check size={15}/> Role-based access</span></div><a className="text-link" href={docsUrl} target="_blank" rel="noreferrer">View API documentation <ArrowRight size={14}/></a></section></div></>}

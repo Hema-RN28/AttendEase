@@ -2,7 +2,7 @@
 
 **Track Attendance. Predict Shortages. Stay Ahead.**
 
-AttendEase is a full-stack attendance management app for students, faculty, and administrators. Attendance is stored in MongoDB and calculated per subject. Students get shortage guidance and can ask Gemini for advice grounded in their attendance data.
+AttendEase is a full-stack attendance management app for students, faculty, and administrators. Attendance is stored in MongoDB and calculated per subject. Students can use the Gemini assistant for general questions and get attendance guidance grounded in their own verified records.
 
 ## Stack
 
@@ -29,7 +29,7 @@ The API refuses to start without `JWT_SECRET` and connects to MongoDB before ser
 - **Faculty:** register as faculty; an administrator assigns faculty to subjects. Assigned faculty can create and edit attendance sessions.
 - **Student:** register as student; an administrator enrolls them in subjects. Students see their own attendance and notifications.
 
-Each subject has its own threshold (default 75%, editable by an administrator). `leave` records do not count in the denominator. Shortage guidance calculates the minimum consecutive present classes needed; a 100% threshold is handled separately.
+Each subject has its own threshold (default 75%, editable by an administrator). `leave` records do not count in the denominator. Shortage guidance calculates the minimum consecutive present classes needed; a 100% threshold is handled separately. The student AI assistant answers general questions and only loads personal attendance context for attendance-related questions.
 
 ## Environment variables
 
