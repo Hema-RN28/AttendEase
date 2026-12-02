@@ -14,6 +14,7 @@ import { fileURLToPath } from 'node:url';
 import { GoogleGenAI } from '@google/genai';
 import { User, Subject, Session, Attendance, Notification, Activity, Webhook, ApiCredential } from './models.js';
 import { isAttendanceRelated } from './assistant.js';
+import { createCorsOptions } from './cors.js';
 
 const serverDirectory = path.dirname(fileURLToPath(import.meta.url));
 const serverEnv = dotenv.config({ path: path.resolve(serverDirectory, '../.env') });
@@ -29,7 +30,7 @@ const AI_CONTEXT_QUERY_TIMEOUT_MS = 5000;
 const app = express();
 const port = process.env.PORT || 5000;
 app.use(helmet());
-app.use(cors({ origin: process.env.CLIENT_URL?.split(',') || 'http://localhost:5173' }));
+app.use(cors(createCorsOptions(process.env.CLIENT_URL)));
 app.use(express.json({ limit: '1mb' }));
 app.use('/api', rateLimit({ windowMs: 15 * 60 * 1000, limit: 300, standardHeaders: 'draft-8', legacyHeaders: false }));
 app.use('/api/auth', rateLimit({ windowMs: 15 * 60 * 1000, limit: 25, standardHeaders: 'draft-8', legacyHeaders: false }));

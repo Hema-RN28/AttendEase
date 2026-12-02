@@ -52,7 +52,7 @@ Never put Gemini keys or JWT secrets in frontend environment variables. Configur
 
 ### Render
 
-Use the included `render.yaml` as a blueprint or create a Node web service with root `server`, build `npm install`, start `npm start`, and health path `/api/health`. Set `MONGODB_URI`, `CLIENT_URL`, `GEMINI_API_KEY`, `ADMIN_EMAIL`, and `ADMIN_PASSWORD`; Render generates `JWT_SECRET` from the blueprint.
+Use the included `render.yaml` as a blueprint or create a Node web service with root `server`, build `npm install`, start `npm start`, and health path `/api/health`. Set `MONGODB_URI`, `CLIENT_URL`, `GEMINI_API_KEY`, `ADMIN_EMAIL`, and `ADMIN_PASSWORD`; Render generates `JWT_SECRET` from the blueprint. `CLIENT_URL` accepts comma-separated frontend origins; the production Vercel origin and local Vite origins are also explicitly allowlisted by the API.
 
 ### Vercel
 
