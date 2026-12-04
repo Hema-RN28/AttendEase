@@ -10,9 +10,17 @@ const userSchema = new Schema({
 }, { timestamps: true });
 const subjectSchema = new Schema({
   name: { type: String, required: true, trim: true }, code: { type: String, required: true, uppercase: true, unique: true },
+  description: { type: String, trim: true, maxlength: 500 }, active: { type: Boolean, default: true },
   department: { type: String, trim: true, default: 'Computer Science' }, semester: { type: Number, min: 1, max: 8, default: 1 },
   faculty: { type: Schema.Types.ObjectId, ref: 'User' }, students: [{ type: Schema.Types.ObjectId, ref: 'User' }],
   threshold: { type: Number, min: 0, max: 100, default: 75 }, schedule: { day: String, time: String, room: String }
+}, { timestamps: true });
+const semesterSchema = new Schema({
+  number: { type: Number, required: true, min: 1, max: 8, unique: true },
+  title: { type: String, required: true, trim: true, maxlength: 80 },
+  description: { type: String, trim: true, maxlength: 300 },
+  active: { type: Boolean, default: true },
+  createdBy: { type: Schema.Types.ObjectId, ref: 'User', required: true },
 }, { timestamps: true });
 const sessionSchema = new Schema({
   subject: { type: Schema.Types.ObjectId, ref: 'Subject', required: true }, date: { type: Date, required: true },
@@ -34,6 +42,7 @@ const credentialSchema = new Schema({ provider: { type: String, enum: ['gemini']
 
 export const User = model('User', userSchema);
 export const Subject = model('Subject', subjectSchema);
+export const Semester = model('Semester', semesterSchema);
 export const Session = model('Session', sessionSchema);
 export const Attendance = model('Attendance', attendanceSchema);
 export const Notification = model('Notification', notificationSchema);
