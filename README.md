@@ -23,6 +23,8 @@ Requirements: Node.js 20+ and a MongoDB Atlas connection string (or local MongoD
 
 The API refuses to start without `JWT_SECRET` and connects to MongoDB before serving requests. If `GEMINI_API_KEY` is unset, core attendance features work and the assistant returns a setup message.
 
+To make a real, independent Gemini API request using the server environment, run `npm run diagnose:gemini --workspace=server`. It sends a short fixed prompt, reports the configured model and sanitized provider errors, and never prints the API key.
+
 ## Roles and access
 
 - **Admin:** bootstrapped from `ADMIN_EMAIL` and `ADMIN_PASSWORD`; manages users, subjects, thresholds, activity, and webhook subscriptions. Public registration cannot create admins.
@@ -42,7 +44,7 @@ Each subject has its own threshold (default 75%, editable by an administrator). 
 | `JWT_EXPIRES_IN` | API | Token lifetime; defaults to `7d` |
 | `CLIENT_URL` | API | Allowed frontend origin(s), comma separated |
 | `GEMINI_API_KEY` | API | Google AI Studio key; server-side only |
-| `GEMINI_MODEL` | API | Model name; defaults to `gemini-3.8-flash` |
+| `GEMINI_MODEL` | API | Model name; defaults to `gemini-3.1-flash-lite` |
 | `ADMIN_EMAIL` / `ADMIN_PASSWORD` | API | First-run admin account |
 | `VITE_API_URL` | Frontend | Render API origin or API base URL, e.g. `https://your-api.onrender.com` or `https://your-api.onrender.com/api` |
 

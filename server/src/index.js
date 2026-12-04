@@ -15,6 +15,7 @@ import { GoogleGenAI } from '@google/genai';
 import { User, Subject, Session, Attendance, Notification, Activity, Webhook, ApiCredential } from './models.js';
 import { isAttendanceRelated } from './assistant.js';
 import { createCorsOptions } from './cors.js';
+import { sanitizeGeminiErrorMessage } from './geminiDiagnostics.js';
 
 const serverDirectory = path.dirname(fileURLToPath(import.meta.url));
 const serverEnv = dotenv.config({ path: path.resolve(serverDirectory, '../.env') });
@@ -37,6 +38,37 @@ app.use('/api/auth', rateLimit({ windowMs: 15 * 60 * 1000, limit: 25, standardHe
 
 const fail = (res, status, message) => res.status(status).json({ message });
 const asyncRoute = fn => (req, res, next) => Promise.resolve(fn(req, res, next)).catch(next);
+const semesterNumber = z.coerce.number().int().min(1).max(8);
+const normalizeStudentId = value => String(value || '').trim().toUpperCase();
+const uniqueIds = ids => new Set(ids.map(String)).size === ids.length;
+function utcDayRange(date) {
+  const start = new Date(Date.UTC(date.getUTCFullYear(), date.getUTCMonth(), date.getUTCDate()));
+  const end = new Date(start); end.setUTCDate(end.getUTCDate() + 1);
+  return { $gte: start, $lt: end };
+}
+function effectiveSemester(attendance) {
+  return attendance.semester ?? attendance.session?.semester ?? attendance.subject?.semester ?? null;
+}
+async function validateSubjectAssignments(data, current = {}) {
+  const department = data.department ?? current.department ?? 'Computer Science';
+  const semester = Number(data.semester ?? current.semester ?? 1);
+  const facultyId = data.faculty !== undefined ? data.faculty : current.faculty;
+  const checkRoster = !current._id || data.students !== undefined || data.semester !== undefined || data.department !== undefined;
+  const studentIds = checkRoster ? (data.students ?? current.students?.map(String) ?? []) : null;
+  if (studentIds && !uniqueIds(studentIds)) return 'A student can only be enrolled once in a subject.';
+  if (facultyId) {
+    const faculty = await User.findOne({ _id: facultyId, role: 'faculty', active: true }).select('_id');
+    if (!faculty) return 'Choose an active faculty account.';
+  }
+  if (studentIds?.length) {
+    const enrolled = await User.find({ _id: { $in: studentIds }, role: 'student', active: true }).select('_id department semester');
+    if (enrolled.length !== studentIds.length) return 'One or more selected students are invalid or inactive.';
+    if (enrolled.some(student => Number(student.semester) !== semester || student.department !== department)) {
+      return 'Enrolled students must match the subject department and semester.';
+    }
+  }
+  return null;
+}
 const auth = asyncRoute(async (req, res, next) => {
   const token = req.headers.authorization?.replace(/^Bearer\s+/i, '');
   if (!token) return fail(res, 401, 'Sign in to continue.');
@@ -52,7 +84,7 @@ const logAction = (actor, action, target, details = {}) => Activity.create({ act
 const notify = (user, title, message, type = 'info') => Notification.create({ user, title, message, type });
 async function notifyIfShort(studentId, subject) {
   const [rows, recent] = await Promise.all([
-    Attendance.find({ student: studentId, subject: subject._id, status: { $ne: 'leave' } }).select('status'),
+    Attendance.find({ student: studentId, subject: subject._id, status: { $ne: 'leave' }, $or: [{ semester: Number(subject.semester) }, { semester: null }] }).select('status'),
     Notification.exists({ user: studentId, title: 'Attendance shortage', createdAt: { $gte: new Date(Date.now() - 7 * 86400000) } })
   ]);
   const attended = rows.filter(row => row.status === 'present').length;
@@ -120,7 +152,8 @@ function geminiHttpError(error, timedOut = false) {
   }
   if (status === 404) return { status: 502, message: 'The configured Gemini model was not found. Check GEMINI_MODEL in the server environment.' };
   if (status === 429) return { status: 429, message: 'Gemini is temporarily rate limited. Wait briefly and try again.' };
-  if (status === 503 || status === 504) return { status: 503, message: 'Gemini is temporarily unavailable. Please try again shortly.' };
+  if (status === 503) return { status: 503, message: 'Gemini returned HTTP 503 (temporary provider unavailability). Please try again shortly.' };
+  if (status === 504) return { status: 503, message: 'Gemini returned HTTP 504 (provider timeout). Please try again shortly.' };
   return { status: 502, message: 'The attendance assistant could not get a response from Gemini. Please try again.' };
 }
 function requestedAttendanceTarget(question) {
@@ -134,21 +167,22 @@ async function overview(user) {
   // then add attendance totals. Starting from Attendance alone hides enrolled
   // subjects until their first class is marked.
   const subjectFilter = user.role === 'student'
-    ? { $or: [{ students: user._id }, { students: { $size: 0 }, department: user.department, semester: user.semester }] }
+    ? { department: user.department, semester: Number(user.semester), $or: [{ students: user._id }, { students: { $size: 0 } }] }
     : user.role === 'faculty' ? { faculty: user._id } : {};
-  const visibleSubjects = await Subject.find(subjectFilter).select('_id name code threshold').sort({ name: 1 }).lean();
+  const visibleSubjects = await Subject.find(subjectFilter).select('_id name code threshold semester department').sort({ name: 1 }).lean();
   const subjectIds = visibleSubjects.map(subject => subject._id);
   const filter = { subject: { $in: subjectIds } };
   if (user.role === 'student') filter.student = user._id;
-  const records = await Attendance.find(filter).populate('subject', 'name code threshold').populate('student', 'name email studentId').populate('session', 'date title').sort({ createdAt: -1 });
+  const fetchedRecords = await Attendance.find(filter).populate('subject', 'name code threshold semester').populate('student', 'name email studentId').populate('session', 'date title semester').sort({ createdAt: -1 });
+  const records = user.role === 'student' ? fetchedRecords.filter(row => Number(effectiveSemester(row)) === Number(user.semester)) : fetchedRecords;
   const groups = new Map();
   for (const subject of visibleSubjects) {
     const key = subject._id.toString();
-    groups.set(key, { subjectId: key, name: subject.name, code: subject.code, threshold: subject.threshold, attended: 0, missed: 0, leave: 0, total: 0 });
+    groups.set(key, { subjectId: key, name: subject.name, code: subject.code, department: subject.department, semester: subject.semester, threshold: subject.threshold, attended: 0, missed: 0, leave: 0, total: 0 });
   }
   for (const row of records) {
     const key = row.subject?._id?.toString(); if (!key) continue;
-    if (!groups.has(key)) groups.set(key, { subjectId: key, name: row.subject.name, code: row.subject.code, threshold: row.subject.threshold, attended: 0, missed: 0, leave: 0, total: 0 });
+    if (!groups.has(key)) groups.set(key, { subjectId: key, name: row.subject.name, code: row.subject.code, semester: row.subject.semester, threshold: row.subject.threshold, attended: 0, missed: 0, leave: 0, total: 0 });
     const g = groups.get(key);
     if (row.status !== 'leave') { g.total++; if (row.status === 'present') g.attended++; else g.missed++; } else g.leave++;
   }
@@ -162,14 +196,19 @@ async function overview(user) {
     const entry = trendMap.get(date); if (row.status !== 'leave') { entry.total++; if (row.status === 'present') entry.attended++; }
   }
   const trend = [...trendMap.values()].slice(-12).map(x => ({ ...x, percentage: percent(x.attended, x.total) }));
-  return { summary: { total: counted, attended, missed: counted - attended, percentage: percent(attended, counted), shortageSubjects: subjects.filter(s => s.status === 'Shortage').length }, subjects, trend, recent: records.slice(0, 8).map(r => ({ id: r.id, name: r.subject?.name, code: r.subject?.code, date: r.session?.date, status: r.status, studentName: r.student?.name })) };
+  return { summary: { total: counted, attended, missed: counted - attended, leave: subjects.reduce((sum, subject) => sum + subject.leave, 0), percentage: percent(attended, counted), shortageSubjects: subjects.filter(s => s.status === 'Shortage').length }, subjects, trend, recent: records.slice(0, 8).map(r => ({ id: r.id, name: r.subject?.name, code: r.subject?.code, date: r.session?.date, status: r.status, studentName: r.student?.name })) };
 }
 
 app.get('/api/health', (req, res) => res.json({ status: 'ok', database: mongoose.connection.readyState === 1 ? 'connected' : 'disconnected' }));
 app.post('/api/auth/register', asyncRoute(async (req, res) => {
-  const schema = z.object({ name: z.string().trim().min(2).max(80), email: z.string().email().max(160), password: z.string().min(8).max(100), role: z.enum(['student', 'faculty']).default('student'), department: z.string().trim().max(80).optional(), semester: z.coerce.number().int().min(1).max(12).optional(), studentId: z.string().trim().max(40).optional(), facultyId: z.string().trim().max(40).optional() });
+  const schema = z.object({ name: z.string().trim().min(2).max(80), email: z.string().email().max(160), password: z.string().min(8).max(100), role: z.enum(['student', 'faculty']).default('student'), department: z.string().trim().min(2).max(80).optional(), semester: semesterNumber.optional(), studentId: z.string().trim().max(40).optional(), facultyId: z.string().trim().max(40).optional() });
   const data = schema.parse(req.body);
+  if (data.role === 'student' && (!data.studentId?.trim() || !data.department?.trim() || !data.semester)) return fail(res, 400, 'Student ID, department, and current semester are required.');
   if (await User.exists({ email: data.email.toLowerCase() })) return fail(res, 409, 'An account with this email already exists.');
+  if (data.role === 'student') {
+    data.studentId = normalizeStudentId(data.studentId);
+    if (await User.exists({ role: 'student', studentId: data.studentId })) return fail(res, 409, 'A student account with this USN / Student ID already exists.');
+  }
   const user = await User.create({ ...data, password: await bcrypt.hash(data.password, 12) });
   await logAction(user._id, 'account.created', 'user', { role: user.role }); res.status(201).json(authPayload(user));
 }));
@@ -180,50 +219,104 @@ app.post('/api/auth/login', asyncRoute(async (req, res) => {
   res.json(authPayload(user));
 }));
 app.get('/api/auth/me', auth, (req, res) => res.json({ user: safeUser(req.user) }));
+app.patch('/api/auth/profile', auth, roles('student'), asyncRoute(async (req, res) => {
+  const data = z.object({ studentId: z.string().trim().min(1).max(40).optional(), department: z.string().trim().min(2).max(80).optional(), semester: semesterNumber.optional() }).refine(value => Object.keys(value).length > 0, 'Provide at least one profile field to update.').parse(req.body);
+  if (data.studentId !== undefined) {
+    data.studentId = normalizeStudentId(data.studentId);
+    if (await User.exists({ role: 'student', studentId: data.studentId, _id: { $ne: req.user._id } })) return fail(res, 409, 'A student account with this USN / Student ID already exists.');
+  }
+  Object.assign(req.user, data);
+  await req.user.save();
+  await logAction(req.user._id, 'student.profile.updated', 'user', { semester: req.user.semester });
+  res.json({ user: safeUser(req.user), message: 'Student profile updated.' });
+}));
 app.get('/api/dashboard', auth, asyncRoute(async (req, res) => res.json(await overview(req.user))));
 app.get('/api/subjects', auth, asyncRoute(async (req, res) => {
-  const filter = req.user.role === 'faculty' ? { faculty: req.user._id } : req.user.role === 'student' ? { $or: [{ students: req.user._id }, { students: { $size: 0 }, department: req.user.department, semester: req.user.semester }] } : {};
-  const subjects = await Subject.find(filter).populate('faculty', 'name email').populate('students', 'name email studentId').sort({ name: 1 });
+  const query = z.object({ semester: semesterNumber.optional() }).parse(req.query);
+  let filter = req.user.role === 'faculty' ? { faculty: req.user._id } : {};
+  if (req.user.role === 'student') {
+    if (query.semester && Number(query.semester) !== Number(req.user.semester)) return fail(res, 403, 'Students can only view subjects in their current semester.');
+    filter = { semester: Number(req.user.semester), $or: [{ students: req.user._id }, { students: { $size: 0 }, department: req.user.department }] };
+  } else if (query.semester) filter.semester = Number(query.semester);
+  const subjectQuery = Subject.find(filter).populate('faculty', 'name email').sort({ name: 1 });
+  if (req.user.role === 'admin') subjectQuery.populate('students', 'name email studentId');
+  const subjects = await subjectQuery;
   res.json({ subjects });
 }));
 app.post('/api/subjects', auth, roles('admin'), asyncRoute(async (req, res) => {
-  const data = z.object({ name: z.string().trim().min(2), code: z.string().trim().min(2), department: z.string().optional(), semester: z.coerce.number().int().min(1).max(12).default(1), threshold: z.coerce.number().min(0).max(100).default(75), faculty: z.string().optional(), students: z.array(z.string()).optional(), schedule: z.object({ day: z.string().optional(), time: z.string().optional(), room: z.string().optional() }).optional() }).parse(req.body);
+  const data = z.object({ name: z.string().trim().min(2), code: z.string().trim().min(2), department: z.string().trim().min(2).max(80).default('Computer Science'), semester: semesterNumber.default(1), threshold: z.coerce.number().min(0).max(100).default(75), faculty: z.string().optional(), students: z.array(z.string()).default([]), schedule: z.object({ day: z.string().optional(), time: z.string().optional(), room: z.string().optional() }).optional() }).parse(req.body);
+  const assignmentError = await validateSubjectAssignments(data);
+  if (assignmentError) return fail(res, 400, assignmentError);
   const subject = await Subject.create(data); await subject.populate('faculty', 'name email'); await logAction(req.user._id, 'subject.created', 'subject', { code: subject.code }); res.status(201).json({ subject });
 }));
 app.patch('/api/subjects/:id', auth, roles('admin'), asyncRoute(async (req, res) => {
-  const data = z.object({ name: z.string().trim().min(2).optional(), threshold: z.coerce.number().min(0).max(100).optional(), faculty: z.string().nullable().optional(), students: z.array(z.string()).optional(), semester: z.coerce.number().int().min(1).max(12).optional(), department: z.string().optional(), schedule: z.object({ day: z.string().optional(), time: z.string().optional(), room: z.string().optional() }).optional() }).parse(req.body);
-  const subject = await Subject.findByIdAndUpdate(req.params.id, data, { new: true, runValidators: true }).populate('faculty', 'name email').populate('students', 'name email studentId'); if (!subject) return fail(res, 404, 'Subject not found.'); res.json({ subject });
+  const data = z.object({ name: z.string().trim().min(2).optional(), threshold: z.coerce.number().min(0).max(100).optional(), faculty: z.string().nullable().optional(), students: z.array(z.string()).optional(), semester: semesterNumber.optional(), department: z.string().trim().min(2).max(80).optional(), schedule: z.object({ day: z.string().optional(), time: z.string().optional(), room: z.string().optional() }).optional() }).parse(req.body);
+  const subject = await Subject.findById(req.params.id); if (!subject) return fail(res, 404, 'Subject not found.');
+  if (data.faculty !== undefined || data.students !== undefined || data.semester !== undefined || data.department !== undefined) {
+    const assignmentError = await validateSubjectAssignments(data, subject.toObject());
+    if (assignmentError) return fail(res, 400, assignmentError);
+  }
+  const semesterChanged = data.semester !== undefined && Number(data.semester) !== Number(subject.semester);
+  if (semesterChanged) {
+    const sessions = await Session.find({ subject: subject._id }).select('_id').lean();
+    const sessionIds = sessions.map(row => row._id);
+    if (sessionIds.length) {
+      await Session.updateMany({ _id: { $in: sessionIds }, semester: { $exists: false } }, { $set: { semester: subject.semester } });
+      await Attendance.updateMany({ session: { $in: sessionIds }, semester: { $exists: false } }, { $set: { semester: subject.semester } });
+    }
+  }
+  Object.assign(subject, data); await subject.save(); await subject.populate([{ path: 'faculty', select: 'name email' }, { path: 'students', select: 'name email studentId' }]); res.json({ subject });
 }));
 app.get('/api/users', auth, roles('admin'), asyncRoute(async (req, res) => {
   const filter = req.query.role ? { role: req.query.role } : {}; const users = await User.find(filter).select('-password').sort({ createdAt: -1 }); res.json({ users: users.map(safeUser) });
 }));
 app.patch('/api/users/:id', auth, roles('admin'), asyncRoute(async (req, res) => {
-  const data = z.object({ active: z.boolean().optional(), role: z.enum(['student', 'faculty', 'admin']).optional(), department: z.string().optional(), semester: z.coerce.number().int().min(1).max(12).optional() }).parse(req.body);
-  const user = await User.findByIdAndUpdate(req.params.id, data, { new: true }).select('-password'); if (!user) return fail(res, 404, 'User not found.'); res.json({ user: safeUser(user) });
+  const data = z.object({ active: z.boolean().optional(), role: z.enum(['student', 'faculty', 'admin']).optional(), department: z.string().trim().min(2).max(80).optional(), semester: semesterNumber.optional() }).parse(req.body);
+  const user = await User.findById(req.params.id); if (!user) return fail(res, 404, 'User not found.');
+  if (data.semester !== undefined && user.role !== 'student' && data.role !== 'student') return fail(res, 400, 'Semester can only be assigned to a student.');
+  if (data.role === 'student' && !user.studentId) return fail(res, 400, 'Add a USN / Student ID before assigning a user the student role.');
+  Object.assign(user, data); await user.save();
+  if (data.semester !== undefined) await logAction(req.user._id, 'student.semester.updated', 'user', { semester: user.semester });
+  res.json({ user: safeUser(user) });
 }));
 app.get('/api/attendance/students', auth, roles('faculty', 'admin'), asyncRoute(async (req, res) => {
   const subject = await Subject.findById(req.query.subject); if (!subject) return fail(res, 404, 'Subject not found.');
   if (req.user.role === 'faculty' && String(subject.faculty) !== String(req.user._id)) return fail(res, 403, 'This subject is not assigned to you.');
-  const students = subject.students.length ? await User.find({ _id: { $in: subject.students }, role: 'student', active: true }).select('-password').sort({ name: 1 }) : await User.find({ role: 'student', department: subject.department, semester: subject.semester, active: true }).select('-password').sort({ name: 1 });
+  const rosterFilter = { role: 'student', department: subject.department, semester: subject.semester, active: true };
+  if (subject.students.length) rosterFilter._id = { $in: subject.students };
+  const students = await User.find(rosterFilter).select('-password').sort({ name: 1 });
   res.json({ students: students.map(safeUser) });
 }));
 app.get('/api/attendance/sessions', auth, asyncRoute(async (req, res) => {
   const subjectId = req.query.subject; const subject = await Subject.findById(subjectId); if (!subject) return fail(res, 404, 'Subject not found.');
   if (req.user.role === 'faculty' && String(subject.faculty) !== String(req.user._id)) return fail(res, 403, 'This subject is not assigned to you.');
-  if (req.user.role === 'student' && (subject.students.length ? !subject.students.some(id => String(id) === String(req.user._id)) : subject.department !== req.user.department || subject.semester !== req.user.semester)) return fail(res, 403, 'You are not enrolled in this subject.');
+  if (req.user.role === 'student' && (Number(subject.semester) !== Number(req.user.semester) || subject.department !== req.user.department || (subject.students.length && !subject.students.some(id => String(id) === String(req.user._id))))) return fail(res, 403, 'You are not enrolled in this current-semester subject.');
   const sessions = await Session.find({ subject: subjectId }).sort({ date: -1 }).populate('faculty', 'name');
   const rows = await Attendance.find({ subject: subjectId, ...(req.user.role === 'student' ? { student: req.user._id } : {}) }).populate('student', 'name email studentId'); res.json({ sessions: sessions.map(s => ({ ...s.toObject(), attendance: rows.filter(r => String(r.session) === String(s._id)).map(r => ({ student: safeUser(r.student), status: r.status })) })) });
+}));
+app.get('/api/attendance/history', auth, roles('student'), asyncRoute(async (req, res) => {
+  const query = z.object({ semester: semesterNumber.optional(), subject: z.string().optional(), date: z.string().regex(/^\d{4}-\d{2}-\d{2}$/).optional() }).parse(req.query);
+  const filter = { student: req.user._id };
+  if (query.subject) filter.subject = query.subject;
+  const rows = await Attendance.find(filter).populate('subject', 'name code department semester').populate('session', 'date title semester').sort({ createdAt: -1 }).limit(1000).lean();
+  const records = rows.map(row => ({ id: String(row._id), sessionId: String(row.session?._id || row.session), subjectId: String(row.subject?._id || row.subject), subjectName: row.subject?.name || 'Subject', subjectCode: row.subject?.code || '', date: row.session?.date || row.createdAt, title: row.session?.title || 'Class session', semester: row.semester ?? row.session?.semester ?? row.subject?.semester ?? null, status: row.status }))
+    .filter(row => (!query.semester || Number(row.semester) === Number(query.semester)) && (!query.date || (row.date && !Number.isNaN(new Date(row.date).getTime()) && new Date(row.date).toISOString().slice(0, 10) === query.date)));
+  res.json({ records });
 }));
 app.post('/api/attendance/sessions', auth, roles('faculty', 'admin'), asyncRoute(async (req, res) => {
   const data = z.object({ subject: z.string(), date: z.coerce.date(), title: z.string().trim().max(100).optional(), records: z.array(z.object({ student: z.string(), status: z.enum(['present', 'absent', 'leave']) })).min(1) }).parse(req.body);
   const subject = await Subject.findById(data.subject); if (!subject) return fail(res, 404, 'Subject not found.');
   if (req.user.role === 'faculty' && String(subject.faculty) !== String(req.user._id)) return fail(res, 403, 'This subject is not assigned to you.');
   const ids = data.records.map(r => r.student); if (new Set(ids).size !== ids.length) return fail(res, 400, 'A student can only appear once per session.');
-  const students = await User.find({ _id: { $in: ids }, role: 'student', active: true }).select('_id'); if (students.length !== ids.length) return fail(res, 400, 'One or more students are invalid or inactive.');
-  const enrolled = subject.students.length ? new Set(subject.students.map(String)) : new Set((await User.find({ role: 'student', department: subject.department, semester: subject.semester, active: true }).select('_id')).map(s => String(s._id)));
+  const dateRange = utcDayRange(data.date);
+  if (await Session.exists({ subject: subject._id, date: dateRange })) return fail(res, 409, 'An attendance session already exists for this subject and date.');
+  const rosterFilter = { role: 'student', department: subject.department, semester: subject.semester, active: true };
+  if (subject.students.length) rosterFilter._id = { $in: subject.students };
+  const students = await User.find({ ...rosterFilter, _id: { ...(rosterFilter._id || {}), $in: ids } }).select('_id'); if (students.length !== ids.length) return fail(res, 400, 'Attendance can only be recorded for active students enrolled in this subject semester.');
+  const enrolled = subject.students.length ? new Set(subject.students.map(String)) : new Set((await User.find(rosterFilter).select('_id')).map(s => String(s._id)));
   if (ids.some(id => !enrolled.has(String(id)))) return fail(res, 400, 'Attendance can only be recorded for students enrolled in this subject.');
-  const session = await Session.create({ subject: subject._id, date: data.date, title: data.title || 'Class session', faculty: req.user._id });
-  await Attendance.insertMany(data.records.map(r => ({ session: session._id, subject: subject._id, student: r.student, status: r.status, markedBy: req.user._id })), { ordered: true });
+  const session = await Session.create({ subject: subject._id, date: data.date, title: data.title || 'Class session', faculty: req.user._id, semester: subject.semester });
+  await Attendance.insertMany(data.records.map(r => ({ session: session._id, subject: subject._id, student: r.student, status: r.status, markedBy: req.user._id, semester: session.semester })), { ordered: true });
   await logAction(req.user._id, 'attendance.recorded', 'session', { subject: subject.code, count: ids.length });
   void dispatchWebhook('attendance.recorded', { sessionId: String(session._id), subjectId: String(subject._id), subject: subject.name, date: session.date, recordCount: ids.length }).catch(error => console.warn('Webhook dispatch failed:', error.message));
   for (const r of data.records) if (r.status === 'absent') await notify(r.student, 'Class missed', `You were marked absent for ${subject.name} on ${data.date.toLocaleDateString()}.`, 'warning');
@@ -235,12 +328,19 @@ app.patch('/api/attendance/sessions/:id', auth, roles('faculty', 'admin'), async
   const session = await Session.findById(req.params.id).populate('subject'); if (!session) return fail(res, 404, 'Session not found.');
   if (req.user.role === 'faculty' && String(session.subject.faculty) !== String(req.user._id)) return fail(res, 403, 'You cannot edit this session.');
   const subject = session.subject;
-  const enrolled = subject.students.length ? new Set(subject.students.map(String)) : new Set((await User.find({ role: 'student', department: subject.department, semester: subject.semester, active: true }).select('_id')).map(s => String(s._id)));
-  if (data.records.some(r => !enrolled.has(String(r.student)))) return fail(res, 400, 'Attendance can only be recorded for students enrolled in this subject.');
+  if (!uniqueIds(data.records.map(row => row.student))) return fail(res, 400, 'A student can only appear once per session.');
+  const rosterFilter = { role: 'student', department: subject.department, semester: subject.semester, active: true };
+  if (subject.students.length) rosterFilter._id = { $in: subject.students };
+  const enrolled = new Set((await User.find(rosterFilter).select('_id')).map(s => String(s._id)));
+  const existingStudentIds = new Set((await Attendance.find({ session: session._id }).distinct('student')).map(String));
+  const allowed = new Set([...enrolled, ...existingStudentIds]);
+  if (data.records.some(r => !allowed.has(String(r.student)))) return fail(res, 400, 'Attendance can only be recorded for students enrolled in this subject or already present in its history.');
+  session.semester ??= subject.semester;
+  await session.save();
   for (const record of data.records) {
     const prior = await Attendance.findOne({ session: session._id, student: record.student });
-    if (prior) { prior.status = record.status; prior.markedBy = req.user._id; await prior.save(); }
-    else await Attendance.create({ session: session._id, subject: session.subject._id, student: record.student, status: record.status, markedBy: req.user._id });
+    if (prior) { prior.status = record.status; prior.markedBy = req.user._id; prior.semester ??= session.semester; await prior.save(); }
+    else await Attendance.create({ session: session._id, subject: session.subject._id, student: record.student, status: record.status, markedBy: req.user._id, semester: session.semester });
   }
   await Promise.all(data.records.map(r => notifyIfShort(r.student, subject)));
   await logAction(req.user._id, 'attendance.edited', 'session', { id: session.id }); res.json({ message: 'Attendance updated.' });
@@ -255,7 +355,7 @@ app.post('/api/ai/guidance', auth, roles('student'), aiRateLimit, asyncRoute(asy
   const { question, history } = schema.parse(req.body);
   const requestStartedAt = performance.now();
   const requestId = crypto.randomUUID().slice(0, 12);
-  const model = process.env.GEMINI_MODEL || 'gemini-3.8-flash';
+  const model = process.env.GEMINI_MODEL || 'gemini-3.1-flash-lite';
   const includeAttendanceContext = isAttendanceRelated(question, history);
   console.info('Gemini chat request received', { requestId, model, contextMode: includeAttendanceContext ? 'attendance' : 'general', questionChars: question.length, historyMessages: history.length });
 
@@ -279,15 +379,16 @@ app.post('/api/ai/guidance', auth, roles('student'), aiRateLimit, asyncRoute(asy
   if (includeAttendanceContext) {
     const contextStartedAt = performance.now();
     try {
-      const [attendanceGroups, enrolledSubjects, shortageNotifications] = await Promise.all([
+      const enrolledSubjects = await Subject.find({ department: req.user.department, semester: Number(req.user.semester), $or: [
+        { students: req.user._id },
+        { students: { $size: 0 } },
+      ] }).select('name code threshold semester').sort({ name: 1 }).maxTimeMS(AI_CONTEXT_QUERY_TIMEOUT_MS).lean();
+      const currentSubjectIds = enrolledSubjects.map(subject => subject._id);
+      const [attendanceGroups, shortageNotifications] = await Promise.all([
         Attendance.aggregate([
-          { $match: { student: req.user._id, status: { $ne: 'leave' } } },
+          { $match: { student: req.user._id, subject: { $in: currentSubjectIds }, semester: { $in: [Number(req.user.semester), null] }, status: { $ne: 'leave' } } },
           { $group: { _id: '$subject', attended: { $sum: { $cond: [{ $eq: ['$status', 'present'] }, 1, 0] } }, total: { $sum: 1 } } },
         ]).option({ maxTimeMS: AI_CONTEXT_QUERY_TIMEOUT_MS }),
-        Subject.find({ $or: [
-          { students: req.user._id },
-          { students: { $size: 0 }, department: req.user.department, semester: req.user.semester },
-        ] }).select('name code threshold').sort({ name: 1 }).maxTimeMS(AI_CONTEXT_QUERY_TIMEOUT_MS).lean(),
         Notification.find({ user: req.user._id, title: { $in: ['Attendance shortage', 'Attendance approaching minimum'] } })
           .select('title message createdAt').sort({ createdAt: -1 }).limit(8).maxTimeMS(AI_CONTEXT_QUERY_TIMEOUT_MS).lean(),
       ]);
@@ -356,7 +457,20 @@ app.post('/api/ai/guidance', auth, roles('student'), aiRateLimit, asyncRoute(asy
     res.json({ answer, facts });
   } catch (error) {
     const failure = geminiHttpError(error, geminiSignal.aborted);
-    console.warn('Gemini chat request failed', { requestId, status: failure.status, providerStatus: Number(error?.status || error?.code) || 'unknown', errorName: String(error?.name || 'Error').slice(0, 60), causeName: String(error?.cause?.name || '').slice(0, 60), causeCode: String(error?.cause?.code || '').slice(0, 60), dbMs: contextMs, providerMs: Math.round(performance.now() - providerStartedAt), totalMs: Math.round(performance.now() - requestStartedAt) });
+    console.warn('Gemini chat request failed', {
+      requestId,
+      model,
+      status: failure.status,
+      providerStatus: Number(error?.status || error?.code) || 'unknown',
+      providerMessage: sanitizeGeminiErrorMessage(error, apiKey),
+      timedOut: geminiSignal.aborted,
+      errorName: String(error?.name || 'Error').slice(0, 60),
+      causeName: String(error?.cause?.name || '').slice(0, 60),
+      causeCode: String(error?.cause?.code || '').slice(0, 60),
+      dbMs: contextMs,
+      providerMs: Math.round(performance.now() - providerStartedAt),
+      totalMs: Math.round(performance.now() - requestStartedAt),
+    });
     return fail(res, failure.status, failure.message);
   }
 }));
